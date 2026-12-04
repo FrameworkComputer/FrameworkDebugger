@@ -422,6 +422,9 @@ def setup_bp5(port, debug=False, configure=True):
     print("Configuring UART mode (115200 8N1)...")
     bp.configuration_request(mode="UART", mode_configuration={'speed': 115200})
 
+    # Release RST/FLPRG in case a previous --reset-hold left them driven
+    gpio_release_all(bp)
+
     return bp
 
 
@@ -681,6 +684,9 @@ def main():
         parser.error("One of --reset, --reset-hold, --pty-bridge, --flash, --log, "
                      "--buspirate-reset, or --buspirate-bootloader is required")
 
+    if args.reset_hold and args.reset:
+        parser.error("--reset-hold and --reset cannot be combined")
+
     if bp_reboot and (args.reset or args.log or args.enter_flash_mode):
         parser.error("--buspirate-reset/--buspirate-bootloader cannot be combined "
                      "with --reset, --log, or --enter-flash-mode")
@@ -746,6 +752,10 @@ def main():
                 bp.close()
             except Exception:
                 pass
+        elif args.reset_hold:
+            # Leave PSU on and IO3 driven low so the EC stays in reset
+            # after we exit; the next --reset releases it.
+            bp.close()
         else:
             gpio_release_all(bp)
             cleanup_bp5(bp)
