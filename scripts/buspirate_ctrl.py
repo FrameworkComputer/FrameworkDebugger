@@ -28,6 +28,8 @@ Usage:
   ./buspirate_ctrl.py --flash ~/Downloads/ec.bin       # Flash single ec.bin (monitor from script dir)
   ./buspirate_ctrl.py --flash ./result/ --no-reset     # Flash without reboot
   ./buspirate_ctrl.py --flash ./result/ --log          # Flash, reset, print boot log
+  ./buspirate_ctrl.py --dump ec_dump.bin               # Read whole EC flash to a file
+  ./buspirate_ctrl.py --dump ec_dump.bin --no-reset    # Dump, leave EC in flash mode
 
 Bus Pirate itself (not the EC):
   ./buspirate_ctrl.py --buspirate-reset                # Reboot the BP5
@@ -559,6 +561,53 @@ def cmd_log(bp, reset=False, debug=False):
     print("\nLog stopped.", file=sys.stderr)
 
 
+def run_uartupdatetool(port_arg, *args):
+    """Run the bundled uartupdatetool against the PTY bridge."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    tool = os.path.join(script_dir, "uartupdatetool")
+    subprocess.run([tool, "--port", port_arg, *args], check=True)
+
+
+def cmd_dump(bp, out_path, no_reset=False, debug=False):
+    """Read the whole EC flash into out_path.
+
+    Enters flash mode, loads npcx_monitor.bin (from this script's
+    directory) into EC RAM, then lets uartupdatetool --read-flash
+    query the flash size and read it all out. Nothing is written to
+    the EC's flash.
+    """
+    out = Path(out_path).expanduser()
+    if out.is_dir():
+        out = out / time.strftime("ec_dump_%Y%m%d_%H%M%S.bin")
+    if out.exists():
+        sys.exit(f"Error: {out} already exists; refusing to overwrite")
+    monitor_bin = Path(__file__).resolve().parent / "npcx_monitor.bin"
+    if not monitor_bin.exists():
+        sys.exit(f"Error: npcx_monitor.bin not found in {monitor_bin.parent}")
+
+    print("Entering EC flash mode...")
+    gpio_enter_flash_mode(bp, debug=debug)
+    time.sleep(0.5)
+
+    with PtyBridge(bp, debug=debug) as bridge:
+        port_arg = bridge.pty_path.removeprefix("/dev/")
+        print(f"PTY bridge: {bridge.pty_path}")
+
+        print("Loading monitor...")
+        run_uartupdatetool(port_arg, "--opr", "wr",
+                           "--addr", "0x200c3020", "--file", str(monitor_bin))
+
+        print(f"Reading EC flash to {out}...")
+        run_uartupdatetool(port_arg, "--read-flash", "--file", str(out))
+
+    print(f"Dump complete: {out} ({out.stat().st_size} bytes)")
+
+    if not no_reset:
+        print("Rebooting EC...")
+        gpio_reset(bp)
+    print("Done.")
+
+
 def cmd_flash(bp, firmware_path, no_reset=False, log=False, debug=False):
     """Full flash workflow: enter flash mode, PTY bridge, uartupdatetool, reset.
 
@@ -659,6 +708,9 @@ def main():
                        help="Full flash workflow with uartupdatetool. "
                             "PATH is a build dir with ec.bin + npcx_monitor.bin, "
                             "or a single ec.bin file (monitor taken from script dir)")
+    group.add_argument("--dump", metavar="FILE",
+                       help="Read the whole EC flash into FILE (or a "
+                            "timestamped file if FILE is a directory)")
     group.add_argument("--buspirate-reset", action="store_true",
                        help="Hardware reset the Bus Pirate itself (not the EC)")
     group.add_argument("--buspirate-bootloader", action="store_true",
@@ -672,7 +724,7 @@ def main():
     parser.add_argument("--enter-flash-mode", action="store_true",
                         help="Enter EC flash mode before primary action")
     parser.add_argument("--no-reset", action="store_true",
-                        help="Skip reset after --flash")
+                        help="Skip reset after --flash/--dump")
 
     args = parser.parse_args()
 
@@ -680,8 +732,8 @@ def main():
     bp_reboot = args.buspirate_reset or args.buspirate_bootloader
 
     if not (args.reset or args.reset_hold or args.pty_bridge or args.flash
-            or args.log or bp_reboot):
-        parser.error("One of --reset, --reset-hold, --pty-bridge, --flash, --log, "
+            or args.dump or args.log or bp_reboot):
+        parser.error("One of --reset, --reset-hold, --pty-bridge, --flash, --dump, --log, "
                      "--buspirate-reset, or --buspirate-bootloader is required")
 
     if args.reset_hold and args.reset:
@@ -739,6 +791,8 @@ def main():
         elif args.flash:
             cmd_flash(bp, args.flash, no_reset=args.no_reset,
                       log=args.log, debug=args.debug)
+        elif args.dump:
+            cmd_dump(bp, args.dump, no_reset=args.no_reset, debug=args.debug)
         elif args.log:
             cmd_log(bp, reset=args.reset, debug=args.debug)
         elif args.reset:
